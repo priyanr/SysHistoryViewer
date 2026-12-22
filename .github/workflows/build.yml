@@ -1,0 +1,76 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+# A newer push to the same branch or tag replaces a run still in progress, so two runs never race to publish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write  # publishing releases
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install llvm-mingw
+        shell: pwsh
+        run: |
+          $version = "20261104"
+          $name = "llvm-mingw-$version-ucrt-x86_64"
+          $zip = "$env:RUNNER_TEMP\llvm-mingw.zip"
+          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/$version/$name.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          "LLVM_MINGW=$env:RUNNER_TEMP\$name" >> $env:GITHUB_ENV
+
+      - name: Build (warnings are errors)
+        shell: cmd
+        run: build.bat
+
+      # Takes two samples, paints and prints the numbers. Private memory is the budget the app is held to;
+      # startup time is only reported, because shared runners are too noisy to gate on 100 ms.
+      - name: Memory budget
+        shell: pwsh
+        run: |
+          $line = (.\build\SysHistoryViewer.exe --perf | Out-String).Trim()
+          Write-Output $line
+          if ($line -notmatch 'private_kb=(\d+)') { throw "no perf output" }
+          $kb = [int]$Matches[1]
+          if ($kb -gt 4096) { throw "private memory $kb KB is over the 4096 KB budget" }
+          "PERF_LINE=$line" >> $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SysHistoryViewer
+          path: build/SysHistoryViewer.exe
+
+      # Every push to main replaces the one rolling "Latest build" pre-release.
+      - name: Publish "Latest build"
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $hash = (Get-FileHash build\SysHistoryViewer.exe -Algorithm SHA256).Hash
+          $subject = git log -1 --format=%s
+          $notes = "Built from $env:GITHUB_SHA on main: $subject`n`nSHA-256 of SysHistoryViewer.exe: ``$hash```n`n``$env:PERF_LINE``"
+          gh release delete latest --yes --cleanup-tag 2>$null
+          $global:LASTEXITCODE = 0  # there is no "latest" release on the first run
+          gh release create latest build\SysHistoryViewer.exe --prerelease --target $env:GITHUB_SHA --title "Latest build" --notes $notes
+
+      # Pushing a tag such as v1.0.0 makes a permanent release, with notes from the commits since the last tag.
+      - name: Publish version release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $hash = (Get-FileHash build\SysHistoryViewer.exe -Algorithm SHA256).Hash
+          gh release create $env:GITHUB_REF_NAME build\SysHistoryViewer.exe --verify-tag --title "SysHistoryViewer $env:GITHUB_REF_NAME" --generate-notes --notes "SHA-256 of SysHistoryViewer.exe: ``$hash``"

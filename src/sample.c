@@ -63,7 +63,7 @@ static void read_processes(void)
     }
 }
 
-static const ProcessEntry *next_entry(const ProcessEntry *e)
+static const ProcessEntry *next_entry_or_null(const ProcessEntry *e)
 {
     return e->NextEntryOffset ? (const ProcessEntry *)((const BYTE *)e + e->NextEntryOffset) : NULL;
 }
@@ -88,7 +88,7 @@ static Sample *take_sample(void)
 
     int count = 0;
     DWORD name_chars = 0;
-    for (const ProcessEntry *e = (const ProcessEntry *)query; e; e = next_entry(e)) {
+    for (const ProcessEntry *e = (const ProcessEntry *)query; e; e = next_entry_or_null(e)) {
         count++;
         name_chars += e->ImageName.Length / sizeof(wchar_t);
     }
@@ -113,7 +113,7 @@ static Sample *take_sample(void)
 
     int n = 0, search = 0;
     DWORD name_start = 0;
-    for (const ProcessEntry *e = (const ProcessEntry *)query; e; e = next_entry(e)) {
+    for (const ProcessEntry *e = (const ProcessEntry *)query; e; e = next_entry_or_null(e)) {
         DWORD pid = (DWORD)(ULONG_PTR)e->UniqueProcessId;
         if (pid == 0)
             continue;  // the idle process: its CPU time is the time nothing ran

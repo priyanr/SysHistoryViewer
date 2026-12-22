@@ -45,8 +45,10 @@ typedef struct {
     DWORD sample_count;   // at least 1
     SampleSummary *samples;
     ULONGLONG *block_offsets;
-    BYTE *raw;            // the unpacked block; NULL before the first read
-    DWORD raw_size;
+    struct DecodedSlot *slots;  // start of the buffer every block is read into; NULL before the first read
+    BYTE *raw;            // the unpacked block, at the end of that buffer
+    DWORD raw_cap;
+    DWORD raw_size;       // 0 while no block is loaded
     DWORD raw_block;      // which block `raw` holds
 } Recording;
 

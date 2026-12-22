@@ -35,3 +35,7 @@ Follows **Project layout** in `.claude/rules/coding-guideline.md`: everything in
 ## Exceptions to the rules
 
 <!-- Deliberate departures from the coding guideline in this repo, with the reason. -->
+
+- One heap block per sample (`take_sample`, `history_read_or_null`) is allowed: the sampling thread hands it to the UI,
+  which frees it. Sampling costs about 0.1% CPU, so rotating buffers would not pay off.
+- Recordings are read on the UI thread. A slow network drive can therefore stall the window; accepted for v1.

@@ -98,6 +98,7 @@ static struct {
     DWORD peak[2];         // its highest CPU and memory_kb
     GraphColumn *columns;
     int column_count;
+    DWORD private_kb;      // this app's memory, read once per sample
     int perf;
     int exit_code;
     DWORD startup_ms;      // 0 until the first paint
@@ -195,14 +196,16 @@ static void layout(void)
 
 static void perf_print(const char *text)
 {
-    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE), console = NULL;
     if (!out || out == INVALID_HANDLE_VALUE) {
         if (!AttachConsole(ATTACH_PARENT_PROCESS))
             return;
-        out = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        out = console = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     }
     DWORD written;
     WriteFile(out, text, (DWORD)lstrlenA(text), &written, NULL);
+    if (console)
+        CloseHandle(console);
 }
 
 // PROCESS_MEMORY_COUNTERS_EX2, missing from the mingw headers. PrivateWorkingSetSize is the number
@@ -223,7 +226,7 @@ static MemoryCounters memory_counters(void)
 }
 
 // What the meters and the list show; NULL for nothing.
-static Sample *shown_sample(void)
+static Sample *shown_sample_or_null(void)
 {
     return app.tab == TAB_RECORD ? app.live : app.moment;
 }
@@ -270,7 +273,7 @@ static int list_visible_rows(void)
 
 static void list_scroll_to(int top)
 {
-    int count = shown_sample() ? shown_sample()->process_count : 0, visible = list_visible_rows();
+    int count = shown_sample_or_null() ? shown_sample_or_null()->process_count : 0, visible = list_visible_rows();
     if (top > count - visible)
         top = count - visible;
     if (top < 0)
@@ -323,7 +326,7 @@ static void list_paint(HWND hwnd)
     RECT c;
     GetClientRect(hwnd, &c);
     const Theme *t = app.theme;
-    const Sample *s = shown_sample();
+    const Sample *s = shown_sample_or_null();
     HGDIOBJ old = SelectObject(dc, app.bold_font);
 
     RECT header = {0, 0, c.right, app.row_h};
@@ -367,7 +370,7 @@ static LRESULT CALLBACK list_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_LBUTTONDOWN: {
         SetFocus(hwnd);
-        Sample *s = shown_sample();
+        Sample *s = shown_sample_or_null();
         int row = app.top + (short)HIWORD(lp) / app.row_h - 1;
         if (!s)
             return 0;
@@ -632,14 +635,14 @@ static void find_hot_spots(void)
     }
 }
 
-// Draws a process of the shown moment over the graphs; the selected one again, or NULL, for none.
+// Draws a process of the shown moment over the graphs; the selected one again for none.
 static void select_process(const Sample *s, const ProcessUsage *p)
 {
-    int same = app.points && p && p->pid == app.selected_pid && p->created == app.selected_created;
+    int same = app.points && p->pid == app.selected_pid && p->created == app.selected_created;
     if (app.points)
         HeapFree(GetProcessHeap(), 0, app.points);
     app.points = NULL;
-    if (p && !same) {
+    if (!same) {
         SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));  // reads the whole recording
         app.selected_pid = p->pid;
         app.selected_created = p->created;
@@ -824,6 +827,8 @@ static void record_clicked(void)
 
 static void on_saved(DWORD error)
 {
+    if (app.rec_state != REC_RUNNING && app.rec_state != REC_SAVING)
+        return;  // record_finish already waited for the thread and closed it
     history_wait(INFINITE);  // the thread has nothing left to do
     app.rec_state = REC_IDLE;
     if (error)
@@ -852,8 +857,8 @@ static void select_tab(int tab)
     ShowWindow(app.list, show);
     ShowWindow(app.graph, tab == TAB_ANALYZE ? show : SW_HIDE);
     layout();
-    if (shown_sample())
-        sort_processes(shown_sample());  // the order may have been changed on the other tab
+    if (shown_sample_or_null())
+        sort_processes(shown_sample_or_null());  // the order may have been changed on the other tab
     list_scroll_to(0);
     SetFocus(app.list);
     InvalidateRect(app.main, NULL, FALSE);
@@ -933,7 +938,7 @@ static void main_paint(HWND hwnd)
     RECT c;
     GetClientRect(hwnd, &c);
     const Theme *t = app.theme;
-    const Sample *s = shown_sample();
+    const Sample *s = shown_sample_or_null();
     HGDIOBJ old = SelectObject(dc, app.ui_font);
 
     RECT status = {0, c.bottom - scale(STATUS_H), c.right, c.bottom};
@@ -1003,7 +1008,6 @@ static void main_paint(HWND hwnd)
     }
 
     fill(dc, &status, t->panel);
-    DWORD kb = (DWORD)(memory_counters().PrivateWorkingSetSize / 1024);
     int len = 0;
     if (s)
         len = wsprintfW(text, L"%d processes   \x00b7   ", s->process_count);
@@ -1013,10 +1017,10 @@ static void main_paint(HWND hwnd)
         len += wsprintfW(text + len, L"sample %lu of %lu   \x00b7   ", app.position + 1, app.recording.sample_count);
     if (app.tab == TAB_ANALYZE && app.points)
         len += wsprintfW(text + len, L"line: %s %lu   \x00b7   ", app.selected_name, app.selected_pid);
-    wsprintfW(text + len, L"this app %lu.%lu MB", kb / 1024, kb % 1024 * 10 / 1024);
+    wsprintfW(text + len, L"this app %lu.%lu MB", app.private_kb / 1024, app.private_kb % 1024 * 10 / 1024);
     status.left = scale(PAD);
     SetTextColor(dc, t->dim);
-    DrawTextW(dc, text, -1, &status, DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(dc, text, -1, &status, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, old);
     paint_end(hwnd, &ps, buffer);
 
@@ -1030,6 +1034,7 @@ static void on_sample(Sample *s)
         HeapFree(GetProcessHeap(), 0, app.live);
     app.live = s;
     sort_processes(s);
+    app.private_kb = (DWORD)(memory_counters().PrivateWorkingSetSize / 1024);
     if (app.tab == TAB_RECORD) {
         list_scroll_to(app.top);  // the process count may have changed
         InvalidateRect(app.main, NULL, FALSE);
@@ -1040,10 +1045,13 @@ static void on_sample(Sample *s)
         UpdateWindow(app.list);
         UpdateWindow(app.graph);
         MemoryCounters mem = memory_counters();
-        char line[256];
-        wsprintfA(line, "private_kb=%lu peak_ws_kb=%lu startup_ms=%lu sample_us=%lu processes=%d\r\n",
-                  (DWORD)(mem.PrivateWorkingSetSize / 1024), (DWORD)(mem.PeakWorkingSetSize / 1024), app.startup_ms,
-                  s->elapsed_us, s->process_count);
+        char line[256] = "error: this Windows doesn't report the private working set\r\n";
+        if (!mem.PrivateWorkingSetSize)
+            app.exit_code = 2;  // 0 KB would pass every budget
+        else
+            wsprintfA(line, "private_kb=%lu peak_ws_kb=%lu startup_ms=%lu sample_us=%lu processes=%d\r\n",
+                      (DWORD)(mem.PrivateWorkingSetSize / 1024), (DWORD)(mem.PeakWorkingSetSize / 1024), app.startup_ms,
+                      s->elapsed_us, s->process_count);
         perf_print(line);
         DestroyWindow(app.main);
     }
@@ -1055,6 +1063,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE:
         app.main = hwnd;
         app.dpi = GetDpiForWindow(hwnd);
+        app.private_kb = (DWORD)(memory_counters().PrivateWorkingSetSize / 1024);
         make_fonts();
         app.list = CreateWindowExW(0, L"SysHistoryViewerList", NULL, WS_CHILD | WS_VISIBLE | WS_VSCROLL, 0, 0, 0, 0,
                                    hwnd, NULL, GetModuleHandleW(NULL), NULL);

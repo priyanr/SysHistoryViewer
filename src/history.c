@@ -457,8 +457,12 @@ DWORD history_open(const wchar_t *path, Recording *r)
     // Every summary and block offset is in the file too, so its size is enough for them. Untouched pages cost nothing.
     ULONGLONG file_size = (ULONGLONG)size.QuadPart;
     r->samples = VirtualAlloc(NULL, 2 * file_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!r->samples)
-        fatal(L"Allocating memory");
+    if (!r->samples) {
+        // The file decides the size, so a huge or damaged one must not end the app.
+        DWORD error = GetLastError();
+        CloseHandle(r->file);
+        return error;
+    }
     r->block_offsets = (ULONGLONG *)((BYTE *)r->samples + (file_size & ~(ULONGLONG)7));
     r->memory_total_kb = header.memory_total_kb;
     if (!header.index_offset || !read_index(r, header.index_offset, file_size))
@@ -481,14 +485,23 @@ void history_close(Recording *r)
 {
     CloseHandle(r->file);
     VirtualFree(r->samples, 0, MEM_RELEASE);
-    if (r->raw)
-        HeapFree(GetProcessHeap(), 0, r->raw);
+    if (r->slots)
+        HeapFree(GetProcessHeap(), 0, r->slots);
     *r = (Recording){0};
 }
 
+// A process of the block being decoded; its name points into the unpacked block.
+typedef struct DecodedSlot {
+    ULONGLONG created;
+    const BYTE *name;
+    DWORD pid, memory_kb;
+    unsigned short name_len, cpu;
+    int alive;
+} DecodedSlot;
+
 static int load_block(Recording *r, DWORD block)
 {
-    if (r->raw && r->raw_block == block)
+    if (r->raw_size && r->raw_block == block)
         return 1;
     LARGE_INTEGER size;
     BlockHeader b;
@@ -499,29 +512,34 @@ static int load_block(Recording *r, DWORD block)
         b.sample_count != (expected < BLOCK_SAMPLES ? expected : BLOCK_SAMPLES))
         return 0;
 
-    if (r->raw)
-        HeapFree(GetProcessHeap(), 0, r->raw);
-    r->raw = heap_alloc(b.raw_size);
-    r->raw_size = b.raw_size;
-    r->raw_block = block;
+    if (!r->slots || b.raw_size > r->raw_cap) {
+        // One buffer: slots, workspace, packed bytes, unpacked bytes. A started process takes at least 6 bytes, which
+        // limits the slots. The workspace stays 16-byte aligned: heap blocks are, and a slot is 32 bytes.
+        ULONG workspace_size, fragment_size;
+        RtlGetCompressionWorkSpaceSize(COMPRESSION_FORMAT_XPRESS_HUFF, &workspace_size, &fragment_size);
+        if (r->slots)
+            HeapFree(GetProcessHeap(), 0, r->slots);
+        SIZE_T slots_size = (b.raw_size / 6 + 1) * sizeof(DecodedSlot);
+        r->slots = heap_alloc(slots_size + workspace_size + 2 * (SIZE_T)b.raw_size);
+        r->raw = (BYTE *)r->slots + slots_size + workspace_size + b.raw_size;
+        r->raw_cap = b.raw_size;
+    }
+    r->raw_size = 0;  // until the new block is complete
     offset += sizeof b + b.sample_count * sizeof(SampleSummary);
     int ok;
     if (b.packed_size == b.raw_size) {
         ok = read_at(r->file, offset, r->raw, b.raw_size);
     } else {
-        ULONG workspace_size, fragment_size, unpacked_size = 0;
-        RtlGetCompressionWorkSpaceSize(COMPRESSION_FORMAT_XPRESS_HUFF, &workspace_size, &fragment_size);
-        BYTE *workspace = heap_alloc((SIZE_T)workspace_size + b.packed_size);  // heap blocks are 16-byte aligned
-        BYTE *packed = workspace + workspace_size;
+        ULONG unpacked_size = 0;
+        BYTE *packed = r->raw - r->raw_cap;
         ok = read_at(r->file, offset, packed, b.packed_size) &&
              RtlDecompressBufferEx(COMPRESSION_FORMAT_XPRESS_HUFF, r->raw, b.raw_size, packed, b.packed_size,
-                                   &unpacked_size, workspace) >= 0 &&
+                                   &unpacked_size, r->slots + r->raw_cap / 6 + 1) >= 0 &&
              unpacked_size == b.raw_size;
-        HeapFree(GetProcessHeap(), 0, workspace);
     }
-    if (!ok) {
-        HeapFree(GetProcessHeap(), 0, r->raw);
-        r->raw = NULL;
+    if (ok) {
+        r->raw_size = b.raw_size;
+        r->raw_block = block;
     }
     return ok;
 }
@@ -541,15 +559,6 @@ static ULONGLONG get_number(const BYTE **p, const BYTE *end)
     *p = NULL;
     return 0;
 }
-
-// A process of the block being decoded; its name points into the unpacked block.
-typedef struct {
-    ULONGLONG created;
-    const BYTE *name;
-    DWORD pid, memory_kb;
-    unsigned short name_len, cpu;
-    int alive;
-} DecodedSlot;
 
 // Applies the operations of one sample at *p to `slots`. Damaged bytes make *p NULL.
 static void decode_sample(const BYTE **p, const BYTE *end, DecodedSlot *slots, DWORD *slot_count)
@@ -592,24 +601,17 @@ static void decode_sample(const BYTE **p, const BYTE *end, DecodedSlot *slots, D
     }
 }
 
-// Room for the processes of the loaded block: a started process takes at least 6 bytes.
-static DecodedSlot *alloc_slots(const Recording *r)
-{
-    return heap_alloc((r->raw_size / 6 + 1) * sizeof(DecodedSlot));
-}
-
 void history_read_process(Recording *r, DWORD pid, ULONGLONG created, ProcessPoint *points)
 {
     for (DWORD first = 0; first < r->sample_count; first += BLOCK_SAMPLES) {
         DWORD samples = r->sample_count - first < BLOCK_SAMPLES ? r->sample_count - first : BLOCK_SAMPLES;
         const BYTE *p = NULL, *end = NULL;
-        DecodedSlot *slots = NULL;
         DWORD slot_count = 0, slot = 0;
         if (load_block(r, first / BLOCK_SAMPLES)) {
             p = r->raw;
             end = p + r->raw_size;
-            slots = alloc_slots(r);
         }
+        DecodedSlot *slots = r->slots;
         for (DWORD i = 0; i < samples; i++) {
             if (p)
                 decode_sample(&p, end, slots, &slot_count);
@@ -620,8 +622,6 @@ void history_read_process(Recording *r, DWORD pid, ULONGLONG created, ProcessPoi
                                     ? (ProcessPoint){slots[slot].memory_kb, slots[slot].cpu}
                                     : (ProcessPoint){0, PROCESS_ABSENT};
         }
-        if (slots)
-            HeapFree(GetProcessHeap(), 0, slots);
     }
 }
 
@@ -630,14 +630,12 @@ Sample *history_read_or_null(Recording *r, DWORD index)
     if (!load_block(r, index / BLOCK_SAMPLES))
         return NULL;
     const BYTE *p = r->raw, *end = r->raw + r->raw_size;
-    DecodedSlot *slots = alloc_slots(r);
+    DecodedSlot *slots = r->slots;
     DWORD slot_count = 0;
     for (DWORD i = 0; p && i <= index % BLOCK_SAMPLES; i++)
         decode_sample(&p, end, slots, &slot_count);
-    if (!p) {
-        HeapFree(GetProcessHeap(), 0, slots);
+    if (!p)
         return NULL;
-    }
 
     int count = 0;
     SIZE_T name_chars = 0;  // UTF-16 never needs more units than UTF-8 bytes
@@ -661,6 +659,5 @@ Sample *history_read_or_null(Recording *r, DWORD index)
         s->processes[n++] = (ProcessUsage){d->created, d->pid, d->memory_kb, name_start, (unsigned short)name_len, d->cpu};
         name_start += (DWORD)name_len;
     }
-    HeapFree(GetProcessHeap(), 0, slots);
     return s;
 }
